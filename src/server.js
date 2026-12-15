@@ -3,21 +3,26 @@ import dotenv from "dotenv";
 
 import pool from "./config/database.js";
 import authRoutes from "./routes/auth.js";
+import orderRoutes from "./routes/orders.js";
+import paymentRoutes from "./routes/payments.js";
 import productRoutes from "./routes/products.js";
 
 dotenv.config();
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const allowedOrigins = new Set([
+  "http://localhost:5173",
+  "http://127.0.0.1:5173",
+  "http://localhost:5174",
+  "http://127.0.0.1:5174",
+]);
+if (process.env.FRONTEND_URL) {
+  allowedOrigins.add(new URL(process.env.FRONTEND_URL).origin);
+}
 
 app.use((req, res, next) => {
-  const allowedOrigins = [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "http://localhost:5174",
-    "http://127.0.0.1:5174",
-  ];
-  if (allowedOrigins.includes(req.headers.origin)) {
+  if (allowedOrigins.has(req.headers.origin)) {
     res.header("Access-Control-Allow-Origin", req.headers.origin);
   }
   res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept, Authorization");
@@ -48,6 +53,8 @@ app.get("/db-test", async (req, res) => {
 
 app.use("/api/auth", authRoutes);
 app.use("/api/products", productRoutes);
+app.use("/api/orders", orderRoutes);
+app.use("/api/payments", paymentRoutes);
 
 app.listen(PORT, () => {
   console.log(`Server berjalan di http://localhost:${PORT}`);
