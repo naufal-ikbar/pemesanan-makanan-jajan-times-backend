@@ -54,11 +54,14 @@ function getPaymentStatus(notification) {
 }
 
 router.post("/midtrans/notification", async (req, res) => {
-  const serverKey = process.env.MIDTRANS_SERVER_KEY;
-  if (!serverKey) {
-    return res.status(503).json({ success: false, message: "Konfigurasi Midtrans belum tersedia" });
+  const signatureSecretKey = process.env.MIDTRANS_SIGNATURE_KEY;
+  if (!signatureSecretKey) {
+    return res.status(503).json({
+      success: false,
+      message: "Konfigurasi MIDTRANS_SIGNATURE_KEY belum tersedia",
+    });
   }
-  if (!isValidSignature(req.body, serverKey)) {
+  if (!isValidSignature(req.body, signatureSecretKey)) {
     return res.status(401).json({ success: false, message: "Signature notifikasi Midtrans tidak valid" });
   }
 
@@ -116,9 +119,9 @@ router.post("/midtrans/notification", async (req, res) => {
       );
       await client.query(
         `UPDATE orders
-         SET payment_status = $1,
-           status = CASE WHEN $1 = 'paid' THEN 'confirmed'
-             WHEN $1 = 'failed' THEN 'cancelled' ELSE status END,
+         SET payment_status = $1::varchar(20),
+           status = CASE WHEN $1::text = 'paid' THEN 'confirmed'
+             WHEN $1::text = 'failed' THEN 'cancelled' ELSE status END,
            updated_at = CURRENT_TIMESTAMP
          WHERE id = $2 AND payment_status IN ('pending', 'unpaid')`,
         [nextStatus, payment.order_id],

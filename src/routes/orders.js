@@ -1,9 +1,36 @@
 import { randomUUID } from "node:crypto";
 import { Router } from "express";
+import jwt from "jsonwebtoken";
 import pool from "../config/database.js";
 
 const router = Router();
 const MAX_ORDER_ITEMS = 50;
+const ORDER_STATUS_TRANSITIONS = {
+  confirmed: "processing",
+  processing: "ready",
+  ready: "completed",
+};
+
+function requireStaff(req, res, next) {
+  const authorization = req.headers.authorization;
+  if (!authorization?.startsWith("Bearer ")) {
+    return res.status(401).json({ success: false, message: "Token staf tidak ditemukan" });
+  }
+
+  try {
+    const user = jwt.verify(
+      authorization.slice(7),
+      process.env.JWT_SECRET || "jajan-times-development-secret",
+    );
+    if (!["admin", "kasir"].includes(user.role)) {
+      return res.status(403).json({ success: false, message: "Hanya admin atau kasir yang dapat mengelola pesanan" });
+    }
+    req.staff = user;
+    return next();
+  } catch {
+    return res.status(401).json({ success: false, message: "Token tidak valid atau kedaluwarsa" });
+  }
+}
 
 function validateOrder(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -78,12 +105,127 @@ function getMidtransConfig() {
       mode === "production"
         ? "https://app.midtrans.com"
         : "https://app.sandbox.midtrans.com",
-    frontendUrl: process.env.FRONTEND_URL || "http://localhost:5173",
+    customerFrontendUrl:
+      process.env.CUSTOMER_FRONTEND_URL
+      || process.env.FRONTEND_URL
+      || "http://localhost:5174",
   };
 }
 
+function getMidtransPaymentStatus(transaction) {
+  const transactionStatus = transaction.transaction_status?.toLowerCase();
+  if (
+    transactionStatus === "settlement"
+    && transaction.status_code === "200"
+    && (!transaction.fraud_status || transaction.fraud_status === "accept")
+  ) {
+    return "paid";
+  }
+  if (
+    transactionStatus === "capture"
+    && transaction.status_code === "200"
+    && transaction.fraud_status === "accept"
+  ) {
+    return "paid";
+  }
+  if (transactionStatus === "pending") {
+    return "pending";
+  }
+  if (["deny", "cancel", "expire"].includes(transactionStatus)) {
+    return "failed";
+  }
+  return null;
+}
+
+async function syncMidtransPayment(orderNumber, amount, currentStatus) {
+  const config = getMidtransConfig();
+  if (!config) {
+    throw new Error("Konfigurasi Midtrans belum lengkap atau MIDTRANS_MODE tidak valid");
+  }
+
+  const statusApiUrl =
+    process.env.MIDTRANS_MODE === "production"
+      ? "https://api.midtrans.com"
+      : "https://api.sandbox.midtrans.com";
+  const response = await fetch(
+    `${statusApiUrl}/v2/${encodeURIComponent(orderNumber)}/status`,
+    {
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${config.serverKey}:`).toString("base64")}`,
+        Accept: "application/json",
+      },
+      signal: AbortSignal.timeout(10000),
+    },
+  );
+  const transaction = await response.json().catch(() => null);
+  if (response.status === 401 || response.status === 403) {
+    const error = new Error(
+      "Midtrans menolak permintaan pemeriksaan status. Sesi pembayaran sudah dibuat, tetapi statusnya belum dapat dipastikan. Periksa akses API status dan konfigurasi akun Midtrans.",
+    );
+    error.midtransStatusCode = response.status;
+    throw error;
+  }
+  if (!response.ok || transaction?.order_id !== orderNumber) {
+    throw new Error(
+      transaction?.status_message
+      || transaction?.error
+      || "Status transaksi tidak dapat diverifikasi ke Midtrans",
+    );
+  }
+
+  const transactionAmount = Number(transaction.gross_amount);
+  if (!Number.isFinite(transactionAmount) || transactionAmount !== amount) {
+    throw new Error("Nominal transaksi Midtrans tidak sesuai dengan pesanan");
+  }
+
+  const paymentStatus = getMidtransPaymentStatus(transaction);
+  if (!paymentStatus || !["pending", "unpaid"].includes(currentStatus)) {
+    return;
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query(
+      `UPDATE payments
+       SET status = $1, provider_transaction_id = $2, payment_type = $3,
+         updated_at = CURRENT_TIMESTAMP
+       WHERE provider = 'midtrans' AND provider_order_id = $4
+         AND status IN ('pending', 'unpaid')
+       RETURNING order_id`,
+      [
+        paymentStatus,
+        transaction.transaction_id || null,
+        transaction.payment_type || null,
+        orderNumber,
+      ],
+    );
+
+    if (result.rows.length > 0) {
+      await client.query(
+        `UPDATE orders
+         SET payment_status = $1::varchar(20),
+           status = CASE WHEN $1::text = 'paid' THEN 'confirmed'
+             WHEN $1::text = 'failed' THEN 'cancelled' ELSE status END,
+           updated_at = CURRENT_TIMESTAMP
+         WHERE id = $2 AND payment_status IN ('pending', 'unpaid')`,
+        [paymentStatus, result.rows[0].order_id],
+      );
+    }
+
+    await client.query("COMMIT");
+  } catch (databaseError) {
+    await client.query("ROLLBACK").catch((rollbackError) => {
+      console.error("Rollback Midtrans status sync error:", rollbackError);
+    });
+    throw databaseError;
+  } finally {
+    client.release();
+  }
+}
+
 async function createSnapTransaction(config, order, customer, items) {
-  const finishUrl = new URL("/checkout", config.frontendUrl);
+  const finishUrl = new URL("/checkout", config.customerFrontendUrl);
   finishUrl.searchParams.set("order", order.order_number);
   const response = await fetch(`${config.apiUrl}/snap/v1/transactions`, {
     method: "POST",
@@ -309,11 +451,171 @@ router.post("/", async (req, res) => {
   }
 });
 
+router.get("/", requireStaff, async (_req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT orders.id, orders.order_number, orders.customer_name, orders.customer_phone,
+         orders.customer_note, orders.total_amount, orders.status, orders.payment_status,
+         orders.created_at, orders.updated_at, orders.completed_at,
+         staff.name AS handled_by_name, payments.provider AS payment_provider,
+         payments.payment_type,
+         COALESCE(
+           json_agg(
+             json_build_object(
+               'id', order_items.id,
+               'productName', order_items.product_name,
+               'quantity', order_items.quantity,
+               'unitPrice', order_items.unit_price,
+               'subtotal', order_items.subtotal,
+               'customNote', order_items.custom_note
+             ) ORDER BY order_items.id
+           ) FILTER (WHERE order_items.id IS NOT NULL),
+           '[]'::json
+         ) AS items
+       FROM orders
+       JOIN payments ON payments.order_id = orders.id
+       LEFT JOIN users AS staff ON staff.id = orders.handled_by
+       LEFT JOIN order_items ON order_items.order_id = orders.id
+       GROUP BY orders.id, staff.name, payments.provider, payments.payment_type
+       ORDER BY orders.created_at DESC, orders.id DESC`,
+    );
+    return res.json({ success: true, orders: result.rows });
+  } catch (error) {
+    console.error("Fetch staff orders error:", error);
+    return res.status(500).json({ success: false, message: "Gagal mengambil daftar pesanan" });
+  }
+});
+
+router.patch("/:orderNumber/payment", requireStaff, async (req, res) => {
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query("BEGIN");
+    const result = await client.query(
+      `SELECT orders.id, orders.status, orders.payment_status, payments.provider
+       FROM orders
+       JOIN payments ON payments.order_id = orders.id
+       WHERE orders.order_number = $1
+       FOR UPDATE OF orders, payments`,
+      [req.params.orderNumber],
+    );
+    if (result.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ success: false, message: "Pesanan tidak ditemukan" });
+    }
+
+    const order = result.rows[0];
+    if (order.provider !== "manual" || !["unpaid", "pending"].includes(order.payment_status)) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ success: false, message: "Pembayaran pesanan ini tidak dapat dikonfirmasi secara manual" });
+    }
+    if (order.status !== "pending") {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ success: false, message: "Status pesanan tidak memungkinkan konfirmasi pembayaran" });
+    }
+
+    await client.query(
+      `UPDATE payments SET status = 'paid', updated_at = CURRENT_TIMESTAMP
+       WHERE order_id = $1`,
+      [order.id],
+    );
+    await client.query(
+      `UPDATE orders SET payment_status = 'paid', status = 'confirmed',
+         handled_by = $1, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2`,
+      [req.staff.id, order.id],
+    );
+    await client.query("COMMIT");
+    return res.json({
+      success: true,
+      order: { orderNumber: req.params.orderNumber, status: "confirmed", paymentStatus: "paid" },
+    });
+  } catch (error) {
+    if (client) {
+      await client.query("ROLLBACK").catch((rollbackError) => {
+        console.error("Rollback manual payment confirmation error:", rollbackError);
+      });
+    }
+    console.error("Confirm manual order payment error:", error);
+    return res.status(500).json({ success: false, message: "Gagal mengonfirmasi pembayaran pesanan" });
+  } finally {
+    client?.release();
+  }
+});
+
+router.patch("/:orderNumber/status", requireStaff, async (req, res) => {
+  const nextStatus = req.body?.status;
+  if (
+    typeof nextStatus !== "string"
+    || !Object.values(ORDER_STATUS_TRANSITIONS).includes(nextStatus)
+  ) {
+    return res.status(400).json({ success: false, message: "Perubahan status pesanan tidak valid" });
+  }
+
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query("BEGIN");
+    const result = await client.query(
+      `SELECT orders.id, orders.status, orders.payment_status
+       FROM orders
+       WHERE orders.order_number = $1
+       FOR UPDATE`,
+      [req.params.orderNumber],
+    );
+    if (result.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ success: false, message: "Pesanan tidak ditemukan" });
+    }
+
+    const order = result.rows[0];
+    if (
+      order.payment_status !== "paid"
+      || ORDER_STATUS_TRANSITIONS[order.status] !== nextStatus
+    ) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ success: false, message: "Pesanan belum dapat dipindahkan ke status tersebut" });
+    }
+
+    if (nextStatus === "completed") {
+      await client.query(
+        `UPDATE orders
+         SET status = $1, handled_by = $2, updated_at = CURRENT_TIMESTAMP,
+           completed_at = CURRENT_TIMESTAMP
+         WHERE id = $3`,
+        [nextStatus, req.staff.id, order.id],
+      );
+    } else {
+      await client.query(
+        `UPDATE orders
+         SET status = $1, handled_by = $2, updated_at = CURRENT_TIMESTAMP
+         WHERE id = $3`,
+        [nextStatus, req.staff.id, order.id],
+      );
+    }
+    await client.query("COMMIT");
+    return res.json({
+      success: true,
+      order: { orderNumber: req.params.orderNumber, status: nextStatus, paymentStatus: order.payment_status },
+    });
+  } catch (error) {
+    if (client) {
+      await client.query("ROLLBACK").catch((rollbackError) => {
+        console.error("Rollback order status update error:", rollbackError);
+      });
+    }
+    console.error("Update order status error:", error);
+    return res.status(500).json({ success: false, message: "Gagal memperbarui status pesanan" });
+  } finally {
+    client?.release();
+  }
+});
+
 router.get("/:orderNumber", async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT orders.order_number, orders.total_amount, orders.status,
-         orders.payment_status, payments.provider
+         orders.payment_status, payments.provider, payments.amount
        FROM orders
        JOIN payments ON payments.order_id = orders.id
        WHERE orders.order_number = $1`,
@@ -322,7 +624,23 @@ router.get("/:orderNumber", async (req, res) => {
     if (result.rows.length === 0) {
       return res.status(404).json({ success: false, message: "Pesanan tidak ditemukan" });
     }
-    const order = result.rows[0];
+    let order = result.rows[0];
+    if (order.provider === "midtrans" && order.payment_status === "pending") {
+      await syncMidtransPayment(
+        order.order_number,
+        Number(order.amount),
+        order.payment_status,
+      );
+      const refreshed = await pool.query(
+        `SELECT orders.order_number, orders.total_amount, orders.status,
+           orders.payment_status, payments.provider
+         FROM orders
+         JOIN payments ON payments.order_id = orders.id
+         WHERE orders.order_number = $1`,
+        [req.params.orderNumber],
+      );
+      order = refreshed.rows[0];
+    }
     return res.json({
       success: true,
       order: {
@@ -334,8 +652,16 @@ router.get("/:orderNumber", async (req, res) => {
       },
     });
   } catch (databaseError) {
-    console.error("Fetch order status error:", databaseError);
-    return res.status(500).json({ success: false, message: "Gagal mengambil status pesanan" });
+    console.error("Fetch or sync order status error:", {
+      message: databaseError.message,
+      midtransStatusCode: databaseError.midtransStatusCode,
+    });
+    return res.status(502).json({
+      success: false,
+      message: databaseError.midtransStatusCode
+        ? databaseError.message
+        : "Status pembayaran belum dapat diverifikasi ke Midtrans. Silakan coba periksa kembali.",
+    });
   }
 });
 
