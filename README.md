@@ -48,3 +48,9 @@ Otorisasi diperiksa oleh backend pada setiap endpoint yang memerlukan akun staf.
 | Melihat status order melalui `GET /api/orders/:orderNumber` | Ya | Ya | Ya |
 
 Dashboard admin dan kasir mengambil semua antrean order dari `GET /api/orders` menggunakan token login. Pembayaran tunai dapat dikonfirmasi melalui `PATCH /api/orders/:orderNumber/payment`; setelah pembayaran berstatus lunas, staf dapat memindahkan status secara berurutan melalui `PATCH /api/orders/:orderNumber/status` dengan body `{ "status": "processing" }`, lalu `ready`, kemudian `completed`. Order selesai tetap muncul pada riwayat order. Endpoint staf tersebut hanya menerima token admin atau kasir. Operasi katalog dan stok hanya menerima token admin. Endpoint checkout dan status order publik dibatasi pada alur pelanggan; endpoint status hanya mengembalikan ringkasan status, bukan data pelanggan atau daftar item.
+
+## Rekomendasi produk
+
+Frontend pelanggan memakai `GET /api/recommendations/products` dan `POST /api/recommendations/recommend` pada backend sebagai proxy ke API rekomendasi. URL upstream dapat diubah lewat `RECOMMENDATION_API_URL`; nilai default-nya adalah `https://jajantimes-rekomendation-api.onrender.com`.
+
+Jalankan `npm run migrate:up` untuk memasukkan nama produk dari katalog rekomendasi ke database. Produk impor ditandai belum tersedia dan harganya belum diatur sampai admin melengkapi data tersebut melalui dashboard, sehingga tidak dapat dipesan dengan harga nol.

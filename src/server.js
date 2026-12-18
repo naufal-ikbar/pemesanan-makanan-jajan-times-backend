@@ -6,6 +6,7 @@ import authRoutes from "./routes/auth.js";
 import orderRoutes from "./routes/orders.js";
 import paymentRoutes from "./routes/payments.js";
 import productRoutes from "./routes/products.js";
+import recommendationRoutes from "./routes/recommendations.js";
 
 dotenv.config();
 
@@ -55,6 +56,7 @@ app.get("/db-test", async (req, res) => {
 
 app.use("/api/auth", authRoutes);
 app.use("/api/products", productRoutes);
+app.use("/api/recommendations", recommendationRoutes);
 app.use("/api/orders", orderRoutes);
 app.use("/api/payments", paymentRoutes);
 
