@@ -33,4 +33,18 @@ Endpoint checkout `POST /api/orders` menerima `customerName`, `phone`, `notes`, 
 
 Midtrans mengirim status pembayaran ke endpoint notifikasi. Status pesanan tidak ditetapkan dari redirect browser; backend memverifikasi signature notifikasi sebelum memperbarui status. `GET /api/orders/:orderNumber` menyediakan status pesanan untuk halaman konfirmasi.
 
-Dashboard admin dan kasir mengambil antrean order dari `GET /api/orders` menggunakan token login. Endpoint staf tersebut mengembalikan data pelanggan, item, pembayaran, dan status pesanan. Pembayaran tunai dapat dikonfirmasi melalui `PATCH /api/orders/:orderNumber/payment`; setelah pembayaran berstatus lunas, staf dapat memindahkan status secara berurutan dengan `PATCH /api/orders/:orderNumber/status` dan body `{ "status": "processing" }`, lalu `ready`, kemudian `completed`. Order selesai akan muncul pada riwayat order selesai. Kedua endpoint pengelolaan hanya menerima token admin atau kasir.
+## Hak akses API
+
+Otorisasi diperiksa oleh backend pada setiap endpoint yang memerlukan akun staf. Mengubah endpoint dari frontend atau memanggil API secara langsung tidak melewati pemeriksaan role.
+
+| Hak akses | Admin | Kasir | Publik |
+| --- | --- | --- | --- |
+| Melihat produk dan kategori | Ya | Ya | Ya |
+| Membuat/mengubah/menghapus produk, kategori, dan stok | Ya | Tidak | Tidak |
+| Melihat semua order beserta data pelanggan, item, pembayaran, dan status | Ya | Ya | Tidak |
+| Mencatat order di tempat melalui `POST /api/orders/pos` | Ya | Ya | Tidak |
+| Mengonfirmasi pembayaran tunai dan mengubah status order | Ya | Ya | Tidak |
+| Membuat checkout pelanggan melalui `POST /api/orders` | Ya | Ya | Ya |
+| Melihat status order melalui `GET /api/orders/:orderNumber` | Ya | Ya | Ya |
+
+Dashboard admin dan kasir mengambil semua antrean order dari `GET /api/orders` menggunakan token login. Pembayaran tunai dapat dikonfirmasi melalui `PATCH /api/orders/:orderNumber/payment`; setelah pembayaran berstatus lunas, staf dapat memindahkan status secara berurutan melalui `PATCH /api/orders/:orderNumber/status` dengan body `{ "status": "processing" }`, lalu `ready`, kemudian `completed`. Order selesai tetap muncul pada riwayat order. Endpoint staf tersebut hanya menerima token admin atau kasir. Operasi katalog dan stok hanya menerima token admin. Endpoint checkout dan status order publik dibatasi pada alur pelanggan; endpoint status hanya mengembalikan ringkasan status, bukan data pelanggan atau daftar item.

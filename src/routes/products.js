@@ -1,6 +1,6 @@
 import { Router } from "express";
-import jwt from "jsonwebtoken";
 import pool from "../config/database.js";
+import { requireAdmin } from "../middleware/authorization.js";
 
 const router = Router();
 const MAX_IMAGE_SIZE_BYTES = 2 * 1024 * 1024;
@@ -10,29 +10,6 @@ const productFields = `
   products.is_customizable, products.is_available,
   categories.name AS category_name
 `;
-
-function requireAdmin(req, res, next) {
-  const authorization = req.headers.authorization;
-
-  if (!authorization?.startsWith("Bearer ")) {
-    return res.status(401).json({ success: false, message: "Token admin tidak ditemukan" });
-  }
-
-  try {
-    const payload = jwt.verify(
-      authorization.slice(7),
-      process.env.JWT_SECRET || "jajan-times-development-secret",
-    );
-
-    if (payload.role !== "admin") {
-      return res.status(403).json({ success: false, message: "Hanya admin yang dapat mengubah produk" });
-    }
-
-    return next();
-  } catch {
-    return res.status(401).json({ success: false, message: "Token tidak valid atau kedaluwarsa" });
-  }
-}
 
 function validateProduct(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {

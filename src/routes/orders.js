@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Router } from "express";
-import jwt from "jsonwebtoken";
 import pool from "../config/database.js";
+import { requireStaff } from "../middleware/authorization.js";
 
 const router = Router();
 const MAX_ORDER_ITEMS = 50;
@@ -11,33 +11,14 @@ const ORDER_STATUS_TRANSITIONS = {
   ready: "completed",
 };
 
-function requireStaff(req, res, next) {
-  const authorization = req.headers.authorization;
-  if (!authorization?.startsWith("Bearer ")) {
-    return res.status(401).json({ success: false, message: "Token staf tidak ditemukan" });
-  }
-
-  try {
-    const user = jwt.verify(
-      authorization.slice(7),
-      process.env.JWT_SECRET || "jajan-times-development-secret",
-    );
-    if (!["admin", "kasir"].includes(user.role)) {
-      return res.status(403).json({ success: false, message: "Hanya admin atau kasir yang dapat mengelola pesanan" });
-    }
-    req.staff = user;
-    return next();
-  } catch {
-    return res.status(401).json({ success: false, message: "Token tidak valid atau kedaluwarsa" });
-  }
-}
-
-function validateOrder(body) {
+function validateOrder(body, { allowOptionalPhone = false, defaultCustomerName = "" } = {}) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return { error: "Data pesanan tidak valid" };
   }
 
-  const customerName = typeof body.customerName === "string" ? body.customerName.trim() : "";
+  const customerName = typeof body.customerName === "string"
+    ? body.customerName.trim() || defaultCustomerName
+    : defaultCustomerName;
   const phone = typeof body.phone === "string" ? body.phone.trim() : "";
   const notes = typeof body.notes === "string" ? body.notes.trim() : "";
   const paymentMethod = body.paymentMethod;
@@ -46,7 +27,7 @@ function validateOrder(body) {
   if (!customerName || customerName.length > 150) {
     return { error: "Nama pelanggan wajib diisi dan maksimal 150 karakter" };
   }
-  if (!/^[0-9+() -]{8,20}$/.test(phone)) {
+  if ((!allowOptionalPhone || phone) && !/^[0-9+() -]{8,20}$/.test(phone)) {
     return { error: "Nomor WhatsApp tidak valid" };
   }
   if (notes.length > 500) {
@@ -86,6 +67,42 @@ function validateOrder(body) {
       items: normalizedItems,
     },
   };
+}
+
+async function prepareOrderItems(items) {
+  const productIds = items.map((item) => item.productId);
+  const result = await pool.query(
+    `SELECT id, name, price
+     FROM products
+     WHERE id = ANY($1::integer[]) AND is_available = true`,
+    [productIds],
+  );
+  if (result.rows.length !== productIds.length) {
+    return { error: "Satu atau lebih produk tidak tersedia. Perbarui keranjang dan coba lagi." };
+  }
+
+  const productById = new Map(result.rows.map((product) => [product.id, product]));
+  const orderItems = items.map(({ productId, quantity }) => {
+    const product = productById.get(productId);
+    const unitPriceCents = Math.round(Number(product.price) * 100);
+    return {
+      id: product.id,
+      name: product.name,
+      quantity,
+      unitPriceCents,
+      unitPrice: unitPriceCents / 100,
+      subtotal: (unitPriceCents * quantity) / 100,
+    };
+  });
+  const totalCents = orderItems.reduce(
+    (sum, item) => sum + item.unitPriceCents * item.quantity,
+    0,
+  );
+  if (!Number.isSafeInteger(totalCents) || totalCents <= 0) {
+    return { error: "Total pesanan tidak valid" };
+  }
+
+  return { orderItems, totalCents };
 }
 
 function makeOrderNumber() {
@@ -265,6 +282,91 @@ async function createSnapTransaction(config, order, customer, items) {
   return result;
 }
 
+router.post("/pos", requireStaff, async (req, res) => {
+  const { value, error } = validateOrder(req.body, {
+    allowOptionalPhone: true,
+    defaultCustomerName: "Pelanggan di Tempat",
+  });
+  if (error) {
+    return res.status(400).json({ success: false, message: error });
+  }
+
+  const paymentStatus = req.body.paymentStatus;
+  if (!["paid", "unpaid"].includes(paymentStatus)) {
+    return res.status(400).json({ success: false, message: "Status pembayaran tidak valid" });
+  }
+
+  let preparedItems;
+  try {
+    preparedItems = await prepareOrderItems(value.items);
+  } catch (databaseError) {
+    console.error("Fetch POS order products error:", databaseError);
+    return res.status(500).json({ success: false, message: "Gagal memeriksa produk pesanan" });
+  }
+  if (preparedItems.error) {
+    return res.status(409).json({ success: false, message: preparedItems.error });
+  }
+
+  const { orderItems, totalCents } = preparedItems;
+  const total = totalCents / 100;
+  const orderNumber = makeOrderNumber();
+  const status = paymentStatus === "paid" ? "confirmed" : "pending";
+  let client;
+
+  try {
+    client = await pool.connect();
+    await client.query("BEGIN");
+    const orderResult = await client.query(
+      `INSERT INTO orders (
+         order_number, handled_by, customer_name, customer_phone, customer_note,
+         total_amount, status, payment_status
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING id`,
+      [
+        orderNumber,
+        req.staff.id,
+        value.customerName,
+        value.phone,
+        value.notes,
+        total,
+        status,
+        paymentStatus,
+      ],
+    );
+
+    for (const item of orderItems) {
+      await client.query(
+        `INSERT INTO order_items (order_id, product_id, product_name, quantity, unit_price, subtotal)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [orderResult.rows[0].id, item.id, item.name, item.quantity, item.unitPrice, item.subtotal],
+      );
+    }
+
+    await client.query(
+      `INSERT INTO payments (order_id, provider, status, amount)
+       VALUES ($1, 'manual', $2, $3)`,
+      [orderResult.rows[0].id, paymentStatus, total],
+    );
+    await client.query("COMMIT");
+
+    return res.status(201).json({
+      success: true,
+      order: { orderNumber, totalAmount: total, paymentStatus, status },
+    });
+  } catch (databaseError) {
+    if (client) {
+      await client.query("ROLLBACK").catch((rollbackError) => {
+        console.error("Rollback POS order transaction error:", rollbackError);
+      });
+    }
+    console.error("Create POS order error:", databaseError);
+    return res.status(500).json({ success: false, message: "Gagal membuat pesanan di tempat" });
+  } finally {
+    client?.release();
+  }
+});
+
 router.post("/", async (req, res) => {
   const { value, error } = validateOrder(req.body);
   if (error) {
@@ -279,50 +381,23 @@ router.post("/", async (req, res) => {
     });
   }
 
-  const productIds = value.items.map((item) => item.productId);
-  let products;
+  let preparedItems;
   try {
-    const result = await pool.query(
-      `SELECT id, name, price
-       FROM products
-       WHERE id = ANY($1::integer[]) AND is_available = true`,
-      [productIds],
-    );
-    products = result.rows;
+    preparedItems = await prepareOrderItems(value.items);
   } catch (databaseError) {
     console.error("Fetch order products error:", databaseError);
     return res.status(500).json({ success: false, message: "Gagal memeriksa produk pesanan" });
   }
-
-  if (products.length !== productIds.length) {
+  if (preparedItems.error) {
     return res.status(409).json({
       success: false,
-      message: "Satu atau lebih produk tidak tersedia. Perbarui keranjang dan coba lagi.",
+      message: preparedItems.error,
     });
   }
 
-  const productById = new Map(products.map((product) => [product.id, product]));
-  const orderItems = value.items.map(({ productId, quantity }) => {
-    const product = productById.get(productId);
-    const unitPriceCents = Math.round(Number(product.price) * 100);
-    return {
-      id: product.id,
-      name: product.name,
-      quantity,
-      unitPriceCents,
-      unitPrice: unitPriceCents / 100,
-      subtotal: (unitPriceCents * quantity) / 100,
-    };
-  });
-  const totalCents = orderItems.reduce(
-    (sum, item) => sum + item.unitPriceCents * item.quantity,
-    0,
-  );
+  const { orderItems, totalCents } = preparedItems;
   const total = totalCents / 100;
 
-  if (!Number.isSafeInteger(totalCents) || totalCents <= 0) {
-    return res.status(400).json({ success: false, message: "Total pesanan tidak valid" });
-  }
   if (
     value.paymentMethod === "midtrans"
     && orderItems.some((item) => item.unitPriceCents % 100 !== 0)
