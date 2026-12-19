@@ -18,10 +18,14 @@ const allowedOrigins = new Set([
   'http://localhost:5174',
   'http://127.0.0.1:5174',
 ]);
-const customerFrontendUrl = process.env.CUSTOMER_FRONTEND_URL || process.env.ADMIN_FRONTEND_URL;
-if (customerFrontendUrl) {
-  allowedOrigins.add(new URL(customerFrontendUrl).origin);
-}
+
+const frontendUrls = [process.env.CUSTOMER_FRONTEND_URL, process.env.ADMIN_FRONTEND_URL];
+
+frontendUrls.forEach((url) => {
+  if (url) {
+    allowedOrigins.add(new URL(url).origin);
+  }
+});
 
 app.use((req, res, next) => {
   if (allowedOrigins.has(req.headers.origin)) {
