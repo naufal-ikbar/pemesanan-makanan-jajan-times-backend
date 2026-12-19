@@ -17,9 +17,10 @@ const allowedOrigins = new Set([
   "http://127.0.0.1:5173",
   "http://localhost:5174",
   "http://127.0.0.1:5174",
+  "https://dashboard-makanan-jajan-times-backe.vercel.app/"
 ]);
 const customerFrontendUrl =
-  process.env.CUSTOMER_FRONTEND_URL || process.env.FRONTEND_URL;
+  process.env.CUSTOMER_FRONTEND_URL || process.env.ADMIN_FRONTEND_URL;
 if (customerFrontendUrl) {
   allowedOrigins.add(new URL(customerFrontendUrl).origin);
 }
